@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "test:delete": "node --experimental-strip-types --test tests/delete.test.mjs",
+    "test:scan": "node --experimental-strip-types --test tests/scan.test.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",

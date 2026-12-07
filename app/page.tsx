@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { ScanSnapshot } from "@/lib/scan";
+import type { DeleteSnapshot } from "@/lib/delete";
 import axios from "axios";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress"; // Update the path to the correct location
@@ -15,31 +17,51 @@ import {
 import Shimmer from "@/components/ui/Shimmer";
 
 export default function Home() {
-  const [nodeModulesPaths, setNodeModulesPaths] = useState([]);
-  const [selectedPaths, setSelectedPaths] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [nodeModulesPaths, setNodeModulesPaths] = useState<string[]>([]);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [scanError, setScanError] = useState("");
+  const [scanInfo, setScanInfo] = useState<ScanSnapshot | null>(null);
+  const [scanVersion, setScanVersion] = useState(0);
+  const [visibleCount, setVisibleCount] = useState(100);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [progress, setProgress] = useState(0);
-
-  // Fetch node_modules paths
-  const fetchNodeModulesPaths = async () => {
-    setLoading(true);
-    try {
-      const res = await axios.get("/api/scan");
-      setNodeModulesPaths(res.data.results);
-    } catch (error) {
-      console.error("Error fetching node_modules paths:", error);
-    }
-    setLoading(false);
-  };
+  const [deleteError, setDeleteError] = useState("");
+  const [deleteStatus, setDeleteStatus] = useState("");
+  const [deleteJobId, setDeleteJobId] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchNodeModulesPaths();
-  }, []);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    setLoading(true);
+    setScanError("");
+    setNodeModulesPaths([]);
+    setScanInfo(null);
+    setVisibleCount(100);
+    const poll = async (refresh: boolean) => {
+      try {
+        const { data } = await axios.get<ScanSnapshot>(refresh ? "/api/scan?refresh=1" : "/api/scan", {
+          signal: controller.signal, timeout: 10_000,
+        });
+        if (controller.signal.aborted) return;
+        setNodeModulesPaths(data.results);
+        setScanInfo(data);
+        if (data.status === "running") timer = setTimeout(() => void poll(false), 500);
+        else setLoading(false);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setScanError(axios.isAxiosError(error) && error.response?.data?.error
+          ? error.response.data.error : "Scan request failed. Please retry.");
+        setLoading(false);
+      }
+    };
+    void poll(scanVersion > 0);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [scanVersion]);
 
   // Toggle selection for a given path
-  const handleSelect = (path) => {
+  const handleSelect = (path: string) => {
     setSelectedPaths((prev) =>
       prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
     );
@@ -50,7 +72,7 @@ export default function Home() {
   //   window.open(`file://${path.replace(/\\/g, "/")}`, "_blank");
   // };
 
-  const handleRevealInExplorer = async (folderPath) => {
+  const handleRevealInExplorer = async (folderPath: string) => {
     try {
       await axios.post("/api/reveal", { folderPath });
     } catch (error) {
@@ -60,23 +82,36 @@ export default function Home() {
 
   // Handle deletion with progress bar
   const handleDelete = async () => {
+    if (deleting || (!deleteJobId && selectedPaths.length === 0)) return;
     setDeleting(true);
-    setProgress(0);
-    const step = 100 / selectedPaths.length;
-
-    for (let i = 0; i < selectedPaths.length; i++) {
-      try {
-        await axios.post("/api/delete", { paths: [selectedPaths[i]] });
-        setProgress((prev) => prev + step);
-      } catch (error) {
-        console.error("Error deleting:", error);
+    setDeleteError("");
+    if (!deleteJobId) { setProgress(0); setDeleteStatus("Starting deletion…"); }
+    try {
+      let job: DeleteSnapshot = deleteJobId
+        ? (await axios.get<DeleteSnapshot>(`/api/delete?id=${deleteJobId}`, { timeout: 10_000 })).data
+        : (await axios.post<DeleteSnapshot>("/api/delete", { paths: selectedPaths }, { timeout: 10_000 })).data;
+      setDeleteJobId(job.id);
+      while (true) {
+        setProgress(job.completed / job.total * 100);
+        setDeleteStatus(`${job.completed} of ${job.total} folders processed`);
+        if (job.status === "complete") break;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        job = (await axios.get<DeleteSnapshot>(`/api/delete?id=${job.id}`, { timeout: 10_000 })).data;
       }
+      const failures = job.results.filter((result) => !result.deleted);
+      setSelectedPaths(failures.map((result) => result.path));
+      setDeleteJobId(null);
+      setScanVersion((version) => version + 1);
+      if (failures.length) {
+        setDeleteError(failures.map((result) => `${result.path}: ${result.error}`).join("\n"));
+      } else setDeleteDialogOpen(false);
+    } catch (error) {
+      setDeleteError(axios.isAxiosError(error) && error.response?.data?.error
+        ? error.response.data.error : "Could not retrieve deletion status. Deletion may still be running. Check status before retrying.");
+      if (axios.isAxiosError(error) && error.response?.status === 404) setDeleteJobId(null);
+    } finally {
+      setDeleting(false);
     }
-
-    await fetchNodeModulesPaths();
-    setDeleting(false);
-    setDeleteDialogOpen(false);
-    setSelectedPaths([]);
   };
 
   return (
@@ -85,16 +120,28 @@ export default function Home() {
         Node Modules Cleaner
       </h1>
 
-      {loading ? (
-        // <p className="text-center">Loading...</p>
+      <div className="flex items-center justify-between gap-4 mb-4">
+        <p role="status">
+          {loading ? `Scanning… ${scanInfo?.directoriesScanned ?? 0} folders checked, ${nodeModulesPaths.length} found`
+            : `${nodeModulesPaths.length} node_modules folders found${scanInfo ? ` in ${(scanInfo.durationMs / 1000).toFixed(2)}s` : ""}`}
+          {!!scanInfo?.skippedDirectories && ` (${scanInfo.skippedDirectories} unreadable folders skipped)`}
+        </p>
+        <Button variant="outline" disabled={loading || deleting} onClick={() => {
+          setSelectedPaths([]);
+          setScanVersion((version) => version + 1);
+        }}>Rescan</Button>
+      </div>
+      {scanError && <p role="alert" className="text-red-600 mb-4">{scanError}</p>}
+      {loading && nodeModulesPaths.length === 0 ? (
         <Shimmer />
       ) : (
         <div className="space-y-4">
-          {nodeModulesPaths.map((path, index) => (
-            <Card key={index} className="flex justify-between items-center p-4">
+          {nodeModulesPaths.slice(0, visibleCount).map((path) => (
+            <Card key={path} className="flex justify-between items-center p-4">
               <div className="flex items-center space-x-3">
                 <Checkbox
                   checked={selectedPaths.includes(path)}
+                  disabled={loading || deleting}
                   onCheckedChange={() => handleSelect(path)}
                 />
                 <p className="truncate w-160">{path}</p>
@@ -108,6 +155,7 @@ export default function Home() {
               </div>
             </Card>
           ))}
+          {nodeModulesPaths.length > visibleCount && <Button variant="outline" onClick={() => setVisibleCount((count) => count + 100)}>Show more</Button>}
 
           {selectedPaths.length > 0 && (
             <Button
@@ -122,12 +170,14 @@ export default function Home() {
       )}
 
       {/* Delete Confirmation Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+      <Dialog open={deleteDialogOpen} onOpenChange={(open) => { if (!deleting) setDeleteDialogOpen(open); }}>
         <DialogContent>
           <DialogTitle>Confirm Deletion</DialogTitle>
           <p>Are you sure you want to delete the selected node_modules?</p>
 
-          {deleting && <Progress value={progress} />}
+          {deleteStatus && <p role="status">{deleteStatus}</p>}
+          {(deleting || deleteJobId) && <Progress value={progress} />}
+          {deleteError && <p role="alert" className="text-red-600 whitespace-pre-wrap max-h-48 overflow-auto">{deleteError}</p>}
 
           <DialogFooter>
             <Button
@@ -140,9 +190,9 @@ export default function Home() {
             <Button
               variant="destructive"
               onClick={handleDelete}
-              disabled={deleting}
+              disabled={deleting || (!deleteJobId && (loading || selectedPaths.length === 0))}
             >
-              {deleting ? "Deleting..." : "Delete"}
+              {deleting ? "Deleting..." : deleteJobId ? "Check status" : "Delete"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -150,143 +200,3 @@ export default function Home() {
     </div>
   );
 }
-
-// "use client";
-
-// import { useState, useEffect } from "react";
-// import axios from "axios";
-// import { Button } from "@/components/ui/button";
-// import {
-//   Table,
-//   TableBody,
-//   TableCell,
-//   TableHead,
-//   TableHeader,
-//   TableRow,
-// } from "@/components/ui/table";
-// import { Checkbox } from "@/components/ui/checkbox";
-// import {
-//   Dialog,
-//   DialogContent,
-//   DialogFooter,
-//   DialogHeader,
-//   DialogTitle,
-// } from "@/components/ui/dialog";
-
-// export default function Home() {
-//   const [nodeModulesPaths, setNodeModulesPaths] = useState([]);
-//   const [selectedPaths, setSelectedPaths] = useState([]);
-//   const [loading, setLoading] = useState(false);
-//   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-//   const [deleting, setDeleting] = useState(false);
-
-//   // Fetch node_modules paths
-//   const fetchNodeModulesPaths = async () => {
-//     setLoading(true);
-//     try {
-//       const res = await axios.get("/api/scan");
-//       setNodeModulesPaths(res.data.results);
-//     } catch (error) {
-//       console.error("Error fetching node_modules paths:", error);
-//     }
-//     setLoading(false);
-//   };
-
-//   useEffect(() => {
-//     fetchNodeModulesPaths();
-//   }, []);
-
-//   // Handle selection toggle
-//   const handleSelect = (path) => {
-//     setSelectedPaths((prev) =>
-//       prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
-//     );
-//   };
-
-//   // Handle delete operation
-//   const handleDelete = async () => {
-//     setDeleting(true);
-//     try {
-//       await axios.post("/api/delete", { paths: selectedPaths });
-//       fetchNodeModulesPaths();
-//       setSelectedPaths([]);
-//     } catch (error) {
-//       console.error("Error deleting node_modules:", error);
-//     }
-//     setDeleting(false);
-//     setDeleteDialogOpen(false);
-//   };
-
-//   return (
-//     <div className="max-w-4xl mx-auto p-6">
-//       <h1 className="text-2xl font-bold mb-4 text-center">
-//         Node Modules Cleaner
-//       </h1>
-//       {loading ? (
-//         <p className="text-center">Scanning...</p>
-//       ) : (
-//         <>
-//           <Table>
-//             <TableHeader>
-//               <TableRow>
-//                 <TableHead>Select</TableHead>
-//                 <TableHead>Path</TableHead>
-//               </TableRow>
-//             </TableHeader>
-//             <TableBody>
-//               {nodeModulesPaths.map((path, index) => (
-//                 <TableRow key={index}>
-//                   <TableCell>
-//                     <Checkbox
-//                       checked={selectedPaths.includes(path)}
-//                       onCheckedChange={() => handleSelect(path)}
-//                     />
-//                   </TableCell>
-//                   <TableCell>{path}</TableCell>
-//                 </TableRow>
-//               ))}
-//             </TableBody>
-//           </Table>
-//           {selectedPaths.length > 0 && (
-//             <Button
-//               variant="destructive"
-//               className="mt-4"
-//               onClick={() => setDeleteDialogOpen(true)}
-//             >
-//               Delete Selected Node Modules
-//             </Button>
-//           )}
-//         </>
-//       )}
-
-//       {/* Delete Confirmation Dialog */}
-//       <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-//         <DialogContent>
-//           <DialogHeader>
-//             <DialogTitle>Confirm Deletion</DialogTitle>
-//           </DialogHeader>
-//           <p>
-//             Are you sure you want to delete the selected node_modules folders?
-//             This action cannot be undone.
-//           </p>
-//           <DialogFooter>
-//             <Button
-//               variant="outline"
-//               onClick={() => setDeleteDialogOpen(false)}
-//               disabled={deleting}
-//             >
-//               Cancel
-//             </Button>
-//             <Button
-//               variant="destructive"
-//               onClick={handleDelete}
-//               disabled={deleting}
-//             >
-//               {deleting ? "Deleting..." : "Delete"}
-//             </Button>
-//           </DialogFooter>
-//         </DialogContent>
-//       </Dialog>
-//     </div>
-//   );
-// }
